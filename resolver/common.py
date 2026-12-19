@@ -67,7 +67,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _catalog(specs: list[ActionSpec]) -> dict[str, str]:
+def catalog(specs: list[ActionSpec]) -> dict[str, str]:
     """Require exactly the action space T plus the single abstention action."""
     names: dict[str, str] = {}
     tokens: set[str] = set()
@@ -99,7 +99,7 @@ def read_action_specs(api_tokens_path: Path) -> list[ActionSpec]:
         for row in read_jsonl(api_tokens_path)
     ]
     specs.append(ActionSpec(None, NO_ADD_TOKEN, "Do not add an API in this state."))
-    _catalog(specs)
+    catalog(specs)
     return specs
 
 
@@ -217,8 +217,26 @@ def render_prompt(
     )
 
 
+def encode_prompt(
+    tokenizer: Any,
+    prompt_input: dict[str, Any],
+    *,
+    api_name_to_token: Mapping[str, str],
+    max_length: int,
+    example_id: str,
+) -> list[int]:
+    prompt = render_prompt(tokenizer, prompt_input, api_name_to_token=api_name_to_token)
+    ids = tokenizer(prompt, add_special_tokens=False).input_ids
+    if not ids or len(ids) > max_length:
+        raise ValueError(
+            "resolver prompt must fit max_length without truncation: "
+            f"example_id={example_id}, tokens={len(ids)}, max_length={max_length}"
+        )
+    return ids
+
+
 def action_token_ids(tokenizer: Any, specs: list[ActionSpec]) -> list[int]:
-    _catalog(specs)
+    catalog(specs)
     output: list[int] = []
     for spec in specs:
         values = tokenizer.encode(spec.token, add_special_tokens=False)
@@ -230,8 +248,9 @@ def action_token_ids(tokenizer: Any, specs: list[ActionSpec]) -> list[int]:
     return output
 
 
-def _normalize_row(row: dict[str, Any], specs: list[ActionSpec]) -> dict[str, Any]:
-    name_to_token = _catalog(specs)
+def _normalize_row(
+    row: dict[str, Any], name_to_token: Mapping[str, str]
+) -> dict[str, Any]:
     value = normalize_input(row.get("input"), api_name_to_token=name_to_token)
     initial = {state["api_token"] for state in value["initial_api_states"]}
     initial_names = {name for name, token in name_to_token.items() if token in initial}
@@ -266,14 +285,31 @@ def _normalize_row(row: dict[str, Any], specs: list[ActionSpec]) -> dict[str, An
     }
 
 
+def active_action_mask(
+    normalized_input: dict[str, Any], specs: list[ActionSpec]
+) -> torch.Tensor:
+    """Eq. (7) excludes every initial API, including those marked DELETE."""
+    initial = {state["api_token"] for state in normalized_input["initial_api_states"]}
+    return torch.tensor([spec.token not in initial for spec in specs], dtype=torch.bool)
+
+
+def next_action_logits(
+    logits: torch.Tensor, attention_mask: torch.Tensor, action_ids: list[int]
+) -> torch.Tensor:
+    """Read the first decoding step after each right-padded prompt."""
+    positions = attention_mask.sum(dim=1).to(logits.device) - 1
+    batch = torch.arange(logits.shape[0], device=logits.device)
+    ids = torch.tensor(action_ids, device=logits.device, dtype=torch.long)
+    return logits[batch, positions].index_select(-1, ids).float()
+
+
 def row_loss_masks(
     row: dict[str, Any], specs: list[ActionSpec]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Eq. (7): mask exactly the initial APIs; <NO_ADD> is always active."""
-    row = _normalize_row(row, specs)
-    initial = {state["api_token"] for state in row["input"]["initial_api_states"]}
+    row = _normalize_row(row, catalog(specs))
     targets = set(row["positive_api_tokens"])
-    active = torch.tensor([spec.token not in initial for spec in specs], dtype=torch.bool)
+    active = active_action_mask(row["input"], specs)
     positive = torch.tensor([spec.token in targets for spec in specs], dtype=torch.bool)
     if not positive.any() or not torch.all(active[positive]):
         raise ValueError("positive actions must form a nonempty subset of active actions")
@@ -285,10 +321,11 @@ def validate_training_rows(
 ) -> dict[str, int]:
     if not rows:
         raise ValueError("training rows cannot be empty")
+    name_to_token = catalog(specs)
     seen_ids: set[str] = set()
     stats = {"rows": 0, "no_add_rows": 0, "multi_positive_rows": 0, "rows_with_masked_apis": 0}
     for row in rows:
-        row = _normalize_row(row, specs)
+        row = _normalize_row(row, name_to_token)
         if row["example_id"] in seen_ids:
             raise ValueError(f"duplicate example_id: {row['example_id']}")
         seen_ids.add(row["example_id"])
@@ -305,11 +342,15 @@ def prepare_training_rows(
     *,
     anchor_source_group: str = "catalog_anchor",
 ) -> list[dict[str, Any]]:
-    
     validate_training_rows(rows, specs)
+    name_to_token = catalog(specs)
     merged: dict[str, dict[str, Any]] = {}
     for raw in rows:
-        row = _normalize_row(raw, specs)
+        row = _normalize_row(raw, name_to_token)
+        # train.py may receive rows already merged by build_training_data.py.
+        source_ids = _strings(row.get("source_example_ids", [row["example_id"]]), "source_example_ids")
+        if not source_ids or source_ids[0] != row["example_id"]:
+            raise ValueError("source_example_ids must start with the example_id")
         is_anchor = row.get("source_group") == anchor_source_group
         if is_anchor and (
             row["input"]["initial_api_states"]
@@ -322,7 +363,7 @@ def prepare_training_rows(
             merged[key] = {
                 **row,
                 "is_catalog_anchor": is_anchor,
-                "source_example_ids": [row["example_id"]],
+                "source_example_ids": source_ids,
             }
             continue
         existing = merged[key]
@@ -334,7 +375,7 @@ def prepare_training_rows(
             spec.api_name for spec in specs if spec.token in targets and spec.api_name is not None
         ]
         existing["is_catalog_anchor"] |= is_anchor
-        existing["source_example_ids"].append(row["example_id"])
+        existing["source_example_ids"].extend(source_ids)
     return list(merged.values())
 
 

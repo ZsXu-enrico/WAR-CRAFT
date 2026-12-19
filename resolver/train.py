@@ -51,16 +51,10 @@ class ResolverDataset(Dataset):
         self.lengths: list[int] = []
         self.encoded_inputs: list[list[int]] = []
         for row in rows:
-            prompt = common.render_prompt(
-                tokenizer, row["input"], api_name_to_token=self.api_name_to_token
+            ids = common.encode_prompt(
+                tokenizer, row["input"], api_name_to_token=self.api_name_to_token,
+                max_length=max_length, example_id=row["example_id"],
             )
-            ids = tokenizer(prompt, add_special_tokens=False).input_ids
-            if not ids or len(ids) > max_length:
-                raise ValueError(
-                    "resolver prompt must fit max_length without truncation: "
-                    f"example_id={row.get('example_id')}, tokens={len(ids)}, "
-                    f"max_length={max_length}"
-                )
             self.lengths.append(len(ids))
             self.encoded_inputs.append(ids)
 
@@ -165,11 +159,9 @@ class MultiPositiveResolverTrainer(Trainer):
             input_ids=inputs["input_ids"],
             attention_mask=inputs["attention_mask"],
         )
-        positions = (inputs["attention_mask"].sum(dim=1) - 1).to(outputs.logits.device)
-        batch_indices = torch.arange(outputs.logits.shape[0], device=outputs.logits.device)
-        next_logits = outputs.logits[batch_indices, positions]
-        action_ids = torch.tensor(self.action_ids, device=next_logits.device, dtype=torch.long)
-        action_logits = next_logits.index_select(dim=-1, index=action_ids).float()
+        action_logits = common.next_action_logits(
+            outputs.logits, inputs["attention_mask"], self.action_ids
+        )
         loss = multi_positive_loss(
             action_logits, inputs["active_action_mask"], inputs["positive_action_mask"]
         )
